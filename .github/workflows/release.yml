@@ -146,12 +146,39 @@ jobs:
           }
           Get-ChildItem $canonicalDir
 
+      # The four runtime DLLs are committed (Windows64/) and shipped next to
+      # the plugin. They are byte-identical to the official Vosk 0.3.45
+      # Windows wheel (vosk-0.3.45-py3-none-win_amd64.whl on PyPI) and are
+      # signed with the plugin. A changed DLL fails here instead of being
+      # signed: update the pins only after checking the new upstream files.
+      - name: check committed Vosk runtime DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64"
+          $pins = [ordered]@{
+            'libgcc_s_seh-1.dll'  = '201bf8a54ebb490f93ea4beb20740a483bf67036b90b5720f32d0c746a72d1e9'
+            'libstdc++-6.dll'     = 'a1d96a848a567d7657e152cfe92e2fd62da412968cc11ec8bdb04bf20ebc5747'
+            'libvosk.dll'         = '9331c2f6a32cf77141af27c9750e79532718f51bbc2e3cea3c60f14ca4251e4e'
+            'libwinpthread-1.dll' = '92caeb8a4ea281c674003462a233f3b445b685b0a6f93eb11254feda2dda9cde'
+          }
+          foreach ($name in $pins.Keys) {
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dir $name)).Hash.ToLowerInvariant()
+            if ($actual -cne $pins[$name]) { throw "$name does not match the pinned Vosk 0.3.45 file: $actual" }
+            Write-Host "$name $actual"
+          }
+
       - name: upload unsigned windows binary
         id: unsigned
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64/${{ env.PRODUCT_NAME }}.4DX
+          path: |
+            ${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64/${{ env.PRODUCT_NAME }}.4DX
+            ${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64/libgcc_s_seh-1.dll
+            ${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64/libstdc++-6.dll
+            ${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64/libvosk.dll
+            ${{ env.BASE_DIR }}/Plugins/${{ env.PRODUCT_NAME }}.bundle/Contents/Windows64/libwinpthread-1.dll
           if-no-files-found: error
           retention-days: 1
 
@@ -172,17 +199,17 @@ jobs:
     permissions:
       contents: read
     outputs:
-      signed-sha256: ${{ steps.check.outputs.signed-sha256 }}
+      signed-manifest: ${{ steps.check.outputs.signed-manifest }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.sign-windows.outputs.signed-artifact-id }}
           path: signed-windows
           merge-multiple: true
-      - name: Bind signed vosk.4DX to this run
+      - name: Bind signed vosk.4DX and runtime DLLs to this run
         id: check
         env:
-          SIGNED_FILE: vosk.4DX
+          SIGNED_FILES: vosk.4DX libgcc_s_seh-1.dll libstdc++-6.dll libvosk.dll libwinpthread-1.dll
           UNSIGNED_ARTIFACT_ID: ${{ needs.build-windows.outputs.artifact-id }}
           UNSIGNED_ARTIFACT_DIGEST: ${{ needs.build-windows.outputs.artifact-digest }}
         run: |
@@ -201,17 +228,19 @@ jobs:
           if bad or src.get("artifact_sha256", "").removeprefix("sha256:") != digest:
               raise SystemExit(f"evidence does not match this run: {bad or ['artifact_sha256']}")
           files = ev["files"]
-          if [f["path"] for f in files] != [env["SIGNED_FILE"]]:
-              raise SystemExit("evidence must cover exactly the one plugin file")
-          f = files[0]
-          signed = hashlib.sha256((root / "signed" / f["path"]).read_bytes()).hexdigest()
-          original = hashlib.sha256((root / "original" / f["path"]).read_bytes()).hexdigest()
-          if (signed != f["signed_sha256"] or original != f["original_sha256"]
-                  or f["signature"].get("valid") is not True or f["signature"].get("timestamped") is not True):
-              raise SystemExit("signed file does not match its verified evidence")
-          print(f"{f['path']}: {original} -> {signed}")
+          if sorted(f["path"] for f in files) != sorted(env["SIGNED_FILES"].split()):
+              raise SystemExit("evidence must cover exactly the plugin and its four runtime DLLs")
+          manifest = []
+          for f in files:
+              signed = hashlib.sha256((root / "signed" / f["path"]).read_bytes()).hexdigest()
+              original = hashlib.sha256((root / "original" / f["path"]).read_bytes()).hexdigest()
+              if (signed != f["signed_sha256"] or original != f["original_sha256"]
+                      or f["signature"].get("valid") is not True or f["signature"].get("timestamped") is not True):
+                  raise SystemExit(f"{f['path']}: signed file does not match its verified evidence")
+              print(f"{f['path']}: {original} -> {signed}")
+              manifest.append(f"{signed}  winbuild/{f['path']}")
           with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"signed-sha256={signed}\n")
+              out.write("signed-manifest<<SIGNED_MANIFEST_EOF\n" + "\n".join(manifest) + "\nSIGNED_MANIFEST_EOF\n")
           PY
 
   build-macos:
@@ -274,13 +303,16 @@ jobs:
 
       - name: stage verified signed windows binary
         env:
-          SIGNED_FILE: vosk.4DX
-          SIGNED_SHA256: ${{ needs.verify-signed-windows.outputs.signed-sha256 }}
+          SIGNED_FILES: vosk.4DX libgcc_s_seh-1.dll libstdc++-6.dll libvosk.dll libwinpthread-1.dll
+          SIGNED_MANIFEST: ${{ needs.verify-signed-windows.outputs.signed-manifest }}
         run: |
           set -euo pipefail
           mkdir -p winbuild
-          cp "signed-windows/signed/$SIGNED_FILE" "winbuild/$SIGNED_FILE"
-          echo "$SIGNED_SHA256  winbuild/$SIGNED_FILE" | shasum -a 256 -c -
+          for f in $SIGNED_FILES; do
+            cp "signed-windows/signed/$f" "winbuild/$f"
+          done
+          test "$(printf '%s\n' "$SIGNED_MANIFEST" | grep -c .)" -eq 5
+          printf '%s\n' "$SIGNED_MANIFEST" | shasum -a 256 -c -
 
       - name: import Developer ID certificate
         env:
@@ -418,6 +450,13 @@ jobs:
 
           echo "Copying $SRC -> $BUNDLE/Contents/Windows64/${PRODUCT}.4DX"
           cp "$SRC" "$BUNDLE/Contents/Windows64/${PRODUCT}.4DX"
+
+          # replace the committed unsigned runtime DLLs with the signed copies
+          for DLL in libgcc_s_seh-1.dll libstdc++-6.dll libvosk.dll libwinpthread-1.dll; do
+            echo "Copying winbuild/$DLL -> $BUNDLE/Contents/Windows64/$DLL"
+            cp "winbuild/$DLL" "$BUNDLE/Contents/Windows64/$DLL"
+            cmp -s "winbuild/$DLL" "$BUNDLE/Contents/Windows64/$DLL"
+          done
 
           echo "BUNDLE_PATH=$BUNDLE" >> "$GITHUB_ENV"
           ls -R "$BUNDLE/Contents"
